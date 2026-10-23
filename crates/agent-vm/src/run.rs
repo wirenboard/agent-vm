@@ -402,10 +402,10 @@ pub struct Args {
 pub async fn launch(agent: Agent, args: Args) -> Result<i32> {
     let session = ProjectSession::for_cwd()?;
     session.ensure_dirs()?;
-    // Reap any orphan sandbox dirs left by earlier crashed launchers in
-    // this same project before we boot. See
-    // `reap_stale_project_sandboxes` for the full rationale.
-    reap_stale_project_sandboxes(&session.project_hash).await;
+    // Reap orphan sandbox dirs left by earlier crashed launchers (any
+    // project) and the image layers only they were holding, before we
+    // boot. See `reap_stale_sandboxes` for the full rationale.
+    reap_stale_sandboxes().await;
     eprintln!(
         "==> {} in {} (state: {})",
         session.sandbox_name,
@@ -1466,8 +1466,8 @@ fn microsandbox_sandboxes_root() -> PathBuf {
     home.join("sandboxes")
 }
 
-/// Best-effort GC of orphan sandbox dirs from earlier crashed launches
-/// in this same project (matching name prefix `agent-vm-<hash>-`).
+/// Best-effort GC of orphan sandbox dirs from earlier crashed launches,
+/// followed by a GC of the image cache they were pinning.
 ///
 /// The Sandbox name now carries the launcher's PID (see
 /// [`crate::session::ProjectSession`]) so two concurrent invocations
@@ -1475,53 +1475,72 @@ fn microsandbox_sandboxes_root() -> PathBuf {
 /// implicit garbage collection: the next launch's `.replace()` would
 /// stop+kill any leftover same-name sandbox and unlink its on-disk
 /// state. With per-launch names that GC never fires; if a launcher
-/// crashes between `Sandbox::create` and the cleanup `Sandbox::remove`
-/// at the end of [`launch`], its `~/.microsandbox/sandboxes/agent-vm-
-/// <hash>-<pid>/` (overlay + logs + DB row) leaks forever. We reap
-/// those here.
+/// dies between `Sandbox::create` and the cleanup `Sandbox::remove`
+/// at the end of [`launch`], its `$MSB_HOME/sandboxes/agent-vm-
+/// <hash>-<pid>/` (up to 4 GiB of `upper.ext4` + logs + DB row) leaks.
+/// We reap those here.
 ///
-/// Safety: we only remove entries whose PID is *not currently alive*
-/// (checked via `/proc/<pid>`), so a peer launcher running right now —
-/// the very case this PR enables — is never touched. The reap also
-/// proactively clears any stale entry whose PID we're about to reuse
-/// ourselves: otherwise `Sandbox::create` would fail with "already
-/// exists" because we dropped `.replace()`. PID reuse for our own
-/// `process::id()` is rare but not impossible after enough crashed
-/// launches accumulate.
-async fn reap_stale_project_sandboxes(project_hash: &str) {
+/// The reap covers *every* project, not just the one being launched.
+/// The common way a launcher dies is the host rebooting or crashing
+/// under a live session, and many projects are one-off worktrees that
+/// never get launched again — a per-project reap left 38 dead sandboxes
+/// (~37 GB) behind on one host, every one of them last heartbeating
+/// right before a reboot.
+///
+/// Safety: we only remove entries whose launcher PID is *not currently
+/// alive* (checked via `/proc/<pid>`), so a peer launcher running right
+/// now — in this project or any other — is never touched. On top of
+/// that, `Sandbox::remove` refuses while the sandbox's own msb process
+/// is still alive. The reap also proactively clears any stale entry
+/// whose PID we're about to reuse ourselves: otherwise `Sandbox::create`
+/// would fail with "already exists" because we dropped `.replace()`.
+///
+/// Dead sandboxes pin the image manifest they booted from, so the image
+/// GC runs after the reap: it drops manifests superseded by a re-pulled
+/// `:latest` that nothing references any more, and the layers only they
+/// used (one full image per template update otherwise).
+async fn reap_stale_sandboxes() {
     let root = microsandbox_sandboxes_root();
-    let entries = match std::fs::read_dir(&root) {
-        Ok(e) => e,
-        Err(_) => return, // no microsandbox home yet — nothing to reap
-    };
-    let prefix = format!("agent-vm-{project_hash}-");
-    for entry in entries.flatten() {
-        let name_os = entry.file_name();
-        let name = match name_os.to_str() {
-            Some(s) => s,
-            None => continue,
-        };
-        let pid_str = match name.strip_prefix(&prefix) {
-            Some(s) => s,
-            None => continue,
-        };
-        let pid: u32 = match pid_str.parse() {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        if pid_alive(pid) {
-            // Either a peer launcher running right now, or — if it's
-            // our own PID — we're about to claim the same name and
-            // `Sandbox::remove` would destroy what we're booting.
-            continue;
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(pid) = launcher_pid(&name) else {
+                continue;
+            };
+            if pid_alive(pid) {
+                // Either a peer launcher running right now, or — if it's
+                // our own PID — we're about to claim the same name and
+                // `Sandbox::remove` would destroy what we're booting.
+                continue;
+            }
+            // Best-effort. `Sandbox::remove` handles "doesn't exist in DB
+            // but dir present" by still removing the dir; conversely if
+            // it's gone from disk but a DB row lingers it cleans that too.
+            // Either way, errors here are not fatal: worst case the user
+            // sees the dir again next launch.
+            let _ = microsandbox::Sandbox::remove(&name).await;
         }
-        // Best-effort. `Sandbox::remove` handles "doesn't exist in DB
-        // but dir present" by still removing the dir; conversely if
-        // it's gone from disk but a DB row lingers it cleans that too.
-        // Either way, errors here are not fatal: worst case the user
-        // sees the dir again next launch.
-        let _ = microsandbox::Sandbox::remove(name).await;
     }
+
+    if let Ok(local) = microsandbox::LocalBackend::new().await
+        && let Err(e) = microsandbox::Image::gc(&local).await
+    {
+        tracing::warn!(error = %e, "image cache GC failed");
+    }
+}
+
+/// Launcher PID encoded in a per-launch sandbox name
+/// (`agent-vm-<project-hash>-<pid>`), or `None` for anything else —
+/// including the fixed-name `agent-vm-pull` / `agent-vm-setup-verify`
+/// sandboxes, which their own commands replace and remove.
+fn launcher_pid(sandbox_name: &str) -> Option<u32> {
+    let (hash, pid) = sandbox_name.strip_prefix("agent-vm-")?.rsplit_once('-')?;
+    if hash.is_empty() || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    pid.parse().ok()
 }
 
 fn pid_alive(pid: u32) -> bool {
@@ -2041,6 +2060,18 @@ mod tests {
         assert_eq!(shell_escape("--flag=value with spaces"), "'--flag=value with spaces'");
         assert_eq!(shell_escape("don't"), "'don'\\''t'");
         assert_eq!(shell_escape(""), "''");
+    }
+
+    #[test]
+    fn launcher_pid_only_matches_per_launch_sandbox_names() {
+        assert_eq!(launcher_pid("agent-vm-4834c5b4b800-1339316"), Some(1339316));
+        assert_eq!(launcher_pid("agent-vm-49df37a2cee5-68047"), Some(68047));
+        // Fixed-name helper sandboxes are owned by their own commands.
+        assert_eq!(launcher_pid("agent-vm-pull"), None);
+        assert_eq!(launcher_pid("agent-vm-setup-verify"), None);
+        // Not ours at all.
+        assert_eq!(launcher_pid("my-sandbox-123"), None);
+        assert_eq!(launcher_pid("agent-vm--123"), None);
     }
 
     // ── IPv6 resolv.conf strip (PLAN.md B3 / upstream issue #5) ───
