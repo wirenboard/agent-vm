@@ -405,7 +405,7 @@ pub async fn launch(agent: Agent, args: Args) -> Result<i32> {
     // Reap orphan sandbox dirs left by earlier crashed launchers (any
     // project) and the image layers only they were holding, before we
     // boot. See `reap_stale_sandboxes` for the full rationale.
-    reap_stale_sandboxes().await;
+    reap_stale_sandboxes(&session.project_hash).await;
     eprintln!(
         "==> {} in {} (state: {})",
         session.sandbox_name,
@@ -1478,69 +1478,107 @@ fn microsandbox_sandboxes_root() -> PathBuf {
 /// dies between `Sandbox::create` and the cleanup `Sandbox::remove`
 /// at the end of [`launch`], its `$MSB_HOME/sandboxes/agent-vm-
 /// <hash>-<pid>/` (up to 4 GiB of `upper.ext4` + logs + DB row) leaks.
-/// We reap those here.
+/// We reap those here, by one of two tests:
 ///
-/// The reap covers *every* project, not just the one being launched.
-/// The common way a launcher dies is the host rebooting or crashing
-/// under a live session, and many projects are one-off worktrees that
-/// never get launched again — a per-project reap left 38 dead sandboxes
-/// (~37 GB) behind on one host, every one of them last heartbeating
-/// right before a reboot.
+/// - **This project:** the launcher PID has no `/proc` entry. A peer
+///   launcher in the same project is never touched. An entry carrying
+///   *our own* PID is stale by definition (we haven't created ours
+///   yet) and is cleared too, otherwise `Sandbox::create` would fail
+///   with "already exists" because we dropped `.replace()`.
+/// - **Any project:** the sandbox dir was created before the host last
+///   booted, so nothing can be running it. This is what reclaims
+///   sandboxes cut off by a reboot or host crash in one-off worktrees
+///   that never get launched again — 38 of them (~37 GB) on one host.
+///   The PID test is deliberately *not* applied across projects: a
+///   launcher in another PID namespace sharing `$HOME` (a Flatpak'd
+///   IDE terminal, a container) has no `/proc` entry visible from
+///   here, and its project is likely to differ from ours.
 ///
-/// Safety: we only remove entries whose launcher PID is *not currently
-/// alive* (checked via `/proc/<pid>`), so a peer launcher running right
-/// now — in this project or any other — is never touched. On top of
-/// that, `Sandbox::remove` refuses while the sandbox's own msb process
-/// is still alive. The reap also proactively clears any stale entry
-/// whose PID we're about to reuse ourselves: otherwise `Sandbox::create`
-/// would fail with "already exists" because we dropped `.replace()`.
+/// Either way `Sandbox::remove` still refuses while the sandbox's msb
+/// process is alive. A dir with no DB row (launcher died mid-create)
+/// is unknown to `Sandbox::remove`, so we unlink it directly.
 ///
 /// Dead sandboxes pin the image manifest they booted from, so the image
 /// GC runs after the reap: it drops manifests superseded by a re-pulled
 /// `:latest` that nothing references any more, and the layers only they
-/// used (one full image per template update otherwise).
-async fn reap_stale_sandboxes() {
+/// used (one full image per template update otherwise). It sits on the
+/// launch path, so it is capped by [`IMAGE_GC_BUDGET`].
+async fn reap_stale_sandboxes(project_hash: &str) {
     let root = microsandbox_sandboxes_root();
+    let boot = host_boot_time();
     if let Ok(entries) = std::fs::read_dir(&root) {
         for entry in entries.flatten() {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            let Some(pid) = launcher_pid(&name) else {
+            let Some((hash, pid)) = parse_sandbox_name(&name) else {
                 continue;
             };
-            if pid_alive(pid) {
-                // Either a peer launcher running right now, or — if it's
-                // our own PID — we're about to claim the same name and
-                // `Sandbox::remove` would destroy what we're booting.
+            let before_boot = boot.is_some_and(|boot| {
+                entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t < boot)
+            });
+            let stale = before_boot
+                || (hash == project_hash && (pid == std::process::id() || !pid_alive(pid)));
+            if !stale {
                 continue;
             }
-            // Best-effort. `Sandbox::remove` handles "doesn't exist in DB
-            // but dir present" by still removing the dir; conversely if
-            // it's gone from disk but a DB row lingers it cleans that too.
-            // Either way, errors here are not fatal: worst case the user
-            // sees the dir again next launch.
-            let _ = microsandbox::Sandbox::remove(&name).await;
+            // Best-effort: errors are not fatal, worst case the dir is
+            // still there next launch.
+            if let Err(microsandbox::MicrosandboxError::SandboxNotFound(_)) =
+                microsandbox::Sandbox::remove(&name).await
+            {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
         }
     }
 
-    if let Ok(local) = microsandbox::LocalBackend::new().await
-        && let Err(e) = microsandbox::Image::gc(&local).await
-    {
-        tracing::warn!(error = %e, "image cache GC failed");
+    let gc = async {
+        let local = microsandbox::LocalBackend::new().await?;
+        microsandbox::Image::gc(&local).await
+    };
+    match tokio::time::timeout(IMAGE_GC_BUDGET, gc).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => tracing::warn!(error = %e, "image cache GC failed"),
+        Err(_) => tracing::warn!("image cache GC timed out; continuing launch"),
     }
 }
 
-/// Launcher PID encoded in a per-launch sandbox name
-/// (`agent-vm-<project-hash>-<pid>`), or `None` for anything else —
-/// including the fixed-name `agent-vm-pull` / `agent-vm-setup-verify`
-/// sandboxes, which their own commands replace and remove.
-fn launcher_pid(sandbox_name: &str) -> Option<u32> {
-    let (hash, pid) = sandbox_name.strip_prefix("agent-vm-")?.rsplit_once('-')?;
-    if hash.is_empty() || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+/// Upper bound on the launch-path image GC (normally a few SELECTs; it
+/// can wait on SQLite's busy timeout behind another launch's writes).
+const IMAGE_GC_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `(project hash, launcher PID)` of a per-launch sandbox name
+/// (`agent-vm-<12 hex>-<pid>`, see [`crate::session::ProjectSession`]),
+/// or `None` for anything else — including the fixed-name
+/// `agent-vm-pull` / `agent-vm-setup-verify` sandboxes, which their own
+/// commands replace and remove.
+fn parse_sandbox_name(sandbox_name: &str) -> Option<(&str, u32)> {
+    let (hash, pid) = sandbox_name.strip_prefix("agent-vm-")?.split_once('-')?;
+    if hash.len() != 12 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }
-    pid.parse().ok()
+    let pid: u32 = pid.parse().ok()?;
+    (pid != 0).then_some((hash, pid))
+}
+
+/// When the host last booted, minus ten minutes of slack: `btime` in
+/// `/proc/stat` follows the wall clock, so an NTP step after boot moves
+/// it. `None` off Linux or if unreadable, which disables the
+/// cross-project reap.
+fn host_boot_time() -> Option<std::time::SystemTime> {
+    let stat = std::fs::read_to_string("/proc/stat").ok()?;
+    let secs: u64 = stat
+        .lines()
+        .find_map(|l| l.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()?;
+    std::time::UNIX_EPOCH
+        .checked_add(std::time::Duration::from_secs(secs))?
+        .checked_sub(std::time::Duration::from_secs(600))
 }
 
 fn pid_alive(pid: u32) -> bool {
@@ -2063,15 +2101,32 @@ mod tests {
     }
 
     #[test]
-    fn launcher_pid_only_matches_per_launch_sandbox_names() {
-        assert_eq!(launcher_pid("agent-vm-4834c5b4b800-1339316"), Some(1339316));
-        assert_eq!(launcher_pid("agent-vm-49df37a2cee5-68047"), Some(68047));
+    fn parse_sandbox_name_only_matches_per_launch_sandboxes() {
+        assert_eq!(
+            parse_sandbox_name("agent-vm-4834c5b4b800-1339316"),
+            Some(("4834c5b4b800", 1339316))
+        );
+        assert_eq!(
+            parse_sandbox_name("agent-vm-49df37a2cee5-68047"),
+            Some(("49df37a2cee5", 68047))
+        );
         // Fixed-name helper sandboxes are owned by their own commands.
-        assert_eq!(launcher_pid("agent-vm-pull"), None);
-        assert_eq!(launcher_pid("agent-vm-setup-verify"), None);
-        // Not ours at all.
-        assert_eq!(launcher_pid("my-sandbox-123"), None);
-        assert_eq!(launcher_pid("agent-vm--123"), None);
+        assert_eq!(parse_sandbox_name("agent-vm-pull"), None);
+        assert_eq!(parse_sandbox_name("agent-vm-setup-verify"), None);
+        // Not a per-launch name.
+        assert_eq!(parse_sandbox_name("my-sandbox-123"), None);
+        assert_eq!(parse_sandbox_name("agent-vm--123"), None);
+        assert_eq!(parse_sandbox_name("agent-vm-abc-123"), None);
+        assert_eq!(parse_sandbox_name("agent-vm-4834C5B4B800-1"), None);
+        assert_eq!(parse_sandbox_name("agent-vm-4834c5b4b800-0"), None);
+        assert_eq!(parse_sandbox_name("agent-vm-4834c5b4b800-1-2"), None);
+    }
+
+    #[test]
+    fn host_boot_time_is_in_the_past() {
+        if let Some(boot) = host_boot_time() {
+            assert!(boot < std::time::SystemTime::now());
+        }
     }
 
     // ── IPv6 resolv.conf strip (PLAN.md B3 / upstream issue #5) ───
