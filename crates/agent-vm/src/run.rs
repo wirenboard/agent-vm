@@ -339,6 +339,13 @@ pub struct Args {
     /// ECONNREFUSED. Use this flag to reach a specific dev box on
     /// the same LAN as the host. Use `--allow-lan` instead if you
     /// want to open the entire Private group at once.
+    ///
+    /// Names work too: while any `--allow-egress` entry (or
+    /// `--allow-lan`) is set, the sandbox resolver no longer answers
+    /// NXDOMAIN for names whose A/AAAA record is a private address
+    /// (DNS rebind protection), so an internal name that resolves to
+    /// an allowed address can be dialled by name. Addresses outside
+    /// the allowed ranges stay unreachable.
     #[arg(long = "allow-egress", value_name = "IP|CIDR", help_heading = "Network egress")]
     allow_egress: Vec<String>,
 
@@ -350,6 +357,9 @@ pub struct Args {
     /// list. Coarser than `--allow-egress <CIDR>`; useful for
     /// "trust everything on my LAN". Loopback, link-local, and
     /// metadata are still denied.
+    ///
+    /// Like `--allow-egress`, this also relaxes DNS rebind
+    /// protection, so LAN names resolve to their private addresses.
     ///
     /// Security note: a compromised in-guest process gets full
     /// access to every device on your LAN with this flag. Prefer
@@ -795,6 +805,16 @@ pub async fn launch(agent: Agent, args: Args) -> Result<i32> {
             "==> Egress policy: --allow-lan enabled (Private RFC1918 + 100.64/10 + fc00::/7 reachable)"
         );
     }
+    // microsandbox's DNS forwarder answers NXDOMAIN for any name whose
+    // A/AAAA record is a private address (rebind protection), whatever
+    // the egress policy says. Without relaxing it, the flags above only
+    // help when the guest dials a literal IP.
+    let relax_dns_rebind = relax_dns_rebind_protection(args.allow_lan, &allow_egress_cidrs);
+    if relax_dns_rebind {
+        eprintln!(
+            "==> Egress policy: DNS rebind protection relaxed (private DNS answers pass; reachability stays limited to the allowed ranges)"
+        );
+    }
     if args.allow_host {
         eprintln!(
             "==> Egress policy: --allow-host enabled (host.microsandbox.internal → host 127.0.0.1 reachable)"
@@ -891,6 +911,9 @@ pub async fn launch(agent: Agent, args: Args) -> Result<i32> {
             }
             for cidr in &allow_egress_for_net {
                 n = n.allow_egress_cidr(*cidr);
+            }
+            if relax_dns_rebind {
+                n = n.dns(|d| d.rebind_protection(false));
             }
             if !has_creds {
                 return n;
@@ -1733,6 +1756,21 @@ fn parse_allow_egress(raw: &[String]) -> Result<Vec<ipnetwork::IpNetwork>> {
         out.push(cidr);
     }
     Ok(out)
+}
+
+/// Whether the egress flags warrant relaxing the sandbox resolver's DNS
+/// rebind protection.
+///
+/// microsandbox's DNS forwarder answers NXDOMAIN for any name whose
+/// A/AAAA record is a private address, regardless of the egress policy.
+/// So `--allow-lan` / `--allow-egress` alone only help when the guest
+/// dials a literal IP: a split-horizon name such as
+/// `intranet.example.com -> 10.0.0.5` never resolves, and the route that
+/// was just opened cannot be used by name. Relax the protection exactly
+/// when the user has opened a path to private space on purpose; the
+/// egress policy still decides which of those addresses are reachable.
+fn relax_dns_rebind_protection(allow_lan: bool, allow_egress: &[ipnetwork::IpNetwork]) -> bool {
+    allow_lan || !allow_egress.is_empty()
 }
 
 /// Parse the raw `--mount` argv strings into `(host, guest)` pairs.
@@ -2582,6 +2620,24 @@ options ndots:2 timeout:1";
         assert!(parse_allow_egress(&["not-an-ip".into()]).is_err());
         assert!(parse_allow_egress(&["10.0.0.1/99".into()]).is_err());
         assert!(parse_allow_egress(&["".into()]).is_err());
+    }
+
+    // ── relax_dns_rebind_protection ──────────────────────────────
+
+    #[test]
+    fn relax_dns_rebind_protection_is_off_by_default() {
+        assert!(!relax_dns_rebind_protection(false, &[]));
+    }
+
+    #[test]
+    fn relax_dns_rebind_protection_follows_allow_lan() {
+        assert!(relax_dns_rebind_protection(true, &[]));
+    }
+
+    #[test]
+    fn relax_dns_rebind_protection_follows_allow_egress() {
+        let cidrs = parse_allow_egress(&["10.100.1.0/24".into()]).expect("ok");
+        assert!(relax_dns_rebind_protection(false, &cidrs));
     }
 
     #[test]

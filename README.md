@@ -196,8 +196,8 @@ Open holes per-launch with these flags — they compose:
 |---|---|---|
 | `--publish HOST:GUEST[/proto]` | host port `HOST` → guest port `GUEST` (`tcp` default; `/udp` for UDP) | inbound to the guest |
 | `--auto-publish` | every `0.0.0.0:*` / `127.0.0.1:*` listener inside the guest is mirrored to the host loopback (Lima-style) | host: `127.0.0.1:<guest-port>` |
-| `--allow-egress IP\|CIDR` (repeatable) | one IP or one CIDR through the egress deny | dial directly by IP |
-| `--allow-lan` | the whole `DestinationGroup::Private` (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7) | dial any LAN IP |
+| `--allow-egress IP\|CIDR` (repeatable) | one IP or one CIDR through the egress deny | dial by IP, or by name (see below) |
+| `--allow-lan` | the whole `DestinationGroup::Private` (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7) | dial any LAN IP, or by name (see below) |
 | `--allow-host` | the per-sandbox gateway IP, which the smoltcp stack rewrites to host `127.0.0.1` | `host.microsandbox.internal:<port>` (already in guest `/etc/hosts`) |
 
 Loopback (guest's own `127.0.0.1`), link-local, and cloud metadata
@@ -206,6 +206,13 @@ disjoint groups by design. `--allow-host` is the narrowest way to
 reach a dev server bound to host `127.0.0.1`; `--allow-lan` is the
 broadest. A compromised in-guest process gets full access to
 whatever you open, so prefer the narrowest flag that fits.
+
+By default the guest's resolver answers NXDOMAIN for any name whose
+A/AAAA record is a private address (DNS rebind protection), so a
+split-horizon name like `intranet.example.com -> 10.0.0.5` would not
+resolve even with the route open. `--allow-egress` and `--allow-lan`
+therefore also relax that protection. The egress policy is unchanged:
+the guest learns the address, but can only reach what you allowed.
 
 ## Troubleshooting
 
